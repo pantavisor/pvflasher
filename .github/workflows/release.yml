@@ -273,7 +273,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
+          # The self-hosted Mac keeps Go's module and build caches on its disk.
+          cache: ${{ runner.environment != 'self-hosted' }}
 
       - name: Install fyne tools
         run: |
