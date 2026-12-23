@@ -256,7 +256,7 @@ jobs:
 
   build-macos:
     name: Build macOS Assets
-    runs-on: macos-latest
+    runs-on: [self-hosted, m1-pantacor]
     needs: test
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
     env:
@@ -307,20 +307,33 @@ jobs:
             [ "$minos" = "11.0" ] && [ "$plist" = "11.0" ] || { echo "::error::$bin requires macOS $minos"; exit 1; }
           done
 
+      # A keychain of this run's own, deleted at the end: the runner is a
+      # long-lived self-hosted Mac, so nothing may stay in its user keychains.
       - name: Import Apple Certificate
         if: env.HAS_APPLE_SIGNING == 'true'
-        uses: apple-actions/import-codesign-certs@v2
-        with:
-          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
-          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          kpass=$(openssl rand -hex 16)
+          printf '%s' "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kpass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kpass" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          # The .p12 holds only our certificate and key: add Apple's Developer
+          # ID G2 intermediate so the chain validates.
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kpass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
 
       - name: Sign macOS app
         if: env.HAS_APPLE_SIGNING == 'true'
         run: |
-          # The .p12 holds only our certificate and key; make sure Apple's
-          # Developer ID G2 intermediate is present so the chain validates.
-          curl -fsSL -o /tmp/DeveloperIDG2CA.cer https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
-          sudo security import /tmp/DeveloperIDG2CA.cer -k /Library/Keychains/System.keychain || true
           security find-identity -v -p codesigning
           # The apps sit in release/darwin/pvflasher-darwin-<arch>/pvflasher.app.
           shopt -s nullglob
@@ -343,8 +356,8 @@ jobs:
         run: |
           for app in release/darwin/*/*.app; do
             echo "Notarizing $app..."
-            ditto -c -k --keepParent "$app" /tmp/notarize.zip
-            xcrun notarytool submit /tmp/notarize.zip --wait \
+            ditto -c -k --keepParent "$app" "$RUNNER_TEMP/notarize.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --wait \
               --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
             xcrun stapler staple "$app"
             spctl -a -vv "$app"
@@ -377,6 +390,10 @@ jobs:
             fi
           done
 
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
       # The .zip files are the self-updater's bundles; keep publishing them.
       - name: Zip apps
         run: |
@@ -398,9 +415,9 @@ jobs:
           fi
           echo "Runner architecture: $ARCH, testing $BINARY_ARCH binary"
           if [ -f "release/darwin/pvflasher-darwin-${BINARY_ARCH}.zip" ]; then
-            unzip -q "release/darwin/pvflasher-darwin-${BINARY_ARCH}.zip" -d /tmp/smoke-test
-            /tmp/smoke-test/pvflasher-darwin-${BINARY_ARCH}/pvflasher.app/Contents/MacOS/pvflasher --help
-            rm -rf /tmp/smoke-test
+            unzip -q "release/darwin/pvflasher-darwin-${BINARY_ARCH}.zip" -d "$RUNNER_TEMP/smoke-test"
+            "$RUNNER_TEMP/smoke-test"/pvflasher-darwin-${BINARY_ARCH}/pvflasher.app/Contents/MacOS/pvflasher --help
+            rm -rf "$RUNNER_TEMP/smoke-test"
             echo "macOS smoke test passed for $BINARY_ARCH"
           else
             echo "Warning: No matching binary for $BINARY_ARCH"
